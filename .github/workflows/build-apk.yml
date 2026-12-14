@@ -19,6 +19,7 @@ jobs:
       
       - name: Install NDK and CMake
         run: |
+          export PATH="$(dirname $(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -n1)):$PATH"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${{ env.NDK_VERSION }}" "cmake;${{ env.CMAKE_VERSION }}"
       - id: cache-deps
