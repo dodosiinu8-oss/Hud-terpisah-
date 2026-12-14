@@ -1,0 +1,775 @@
+// Android performance hints (ADPF: Android Dynamic Performance Framework; runtime/platform.h perf_hint_*). The threads
+// the frame rate rests on share one hint session whose target is the frame period at the settings' FPS, and each
+// presented frame's work is reported to it: the system then picks cores and clocks for that rate (it raises the
+// threads' clock floor when frames run long and lets it down when they are short), rather than its load tracking
+// winding the clocks down during every frame's waits and up again too late.
+//   MHGU_ADPF=0             no session
+//   MHGU_ADPF_LOG=1         every 2 s: the work reported per frame (average, max), each thread's CPU time per frame
+//                           (average / max), the target, the thermal headroom and status (also without a session)
+//   MHGU_ADPF_TARGET=<pct>  the target as a percentage of the frame period (default 100; lower: boosted sooner, warmer)
+//   MHGU_ADPF_RENEW=<s>     (1.0.2, a test) the same target sent again every s seconds (renew, below)
+//   MHGU_PERF_ADPF70=0|1    (on: Moto g06 Toaster 30, 2.832 -> 2.789 W, CPU -4.8 %) without MHGU_ADPF_TARGET, the target is 70 % of the period at FPS limits of
+//                           60 and below, as in the MH4U port, and the efficient cores go by the period (below)
+//   MHGU_PERF_EFFICIENT=1   (off: no effect measured) efficiency_follow forgives a lone frame over the target (below)
+//   MHGU_ADPF_EFFICIENT=force  (a test) the efficient cores asked for once the session is made, and never let go: what
+//                           they save at most
+//   MHGU_PERF_MEMTHREAD=1   (on by default) the minute's [mem] line read and written on a thread of its own (mem_watch)
+//
+// The target as all of the period: the system winds the clocks down until the busiest thread's work fills it, so
+// frames then end on either side of a vsync as their work varies (the Moto g06 at Toaster's 30 FPS: work 25.5 ms on
+// average and 33 at most, of 33.3). The MH4U port's 70 % put its frames back on the vsync there (p90 50 -> 33 ms, no
+// stutters, less CPU time: the same work at a higher clock, done sooner); above 60 the CPU is not what limits a phone
+// that gets there, and a lower target would only raise its clocks, so it stays all of the period.
+//
+// The threads: the game's update thread (runtime/hle/vi.c vi_pause_game, once a frame), the presenting one
+// (runtime/nvn/vulkan/device.c backend_present) and the one translating command lists (exec.c backend_execute) when it
+// is another. The session is made with the first two once both are known (those still running: a thread whose CPU
+// clock no longer answers has ended). A translating thread joins it with APerformanceHint_setThreads (API 34) only once
+// it has submitted in SUBMIT_FRAMES frames in a row - a thread that submits a few times while loading and ends doesn't
+// - as does a game or render thread that turns up later; one that ended leaves it then. The functions are looked up in
+// libandroid.so at run time (API 33; the app's minimum is 28: below 33 there is no session), and the session is made
+// on a thread of its own (binder calls: the frame's path only reports, which the system batches).
+//
+// A frame's work: the busiest session thread's CPU time since the previous present (CLOCK_THREAD_CPUTIME_ID: what it
+// computed, with the time it spent blocked left out wherever that was - the guest's waits on its events (vsync, the
+// other thread's work), the frame limiter's sleep, the GPU waits, vk_lock). The render thread's time from frame start to
+// present less its GPU waits (vk_wait_seq) would still count the guest's own waits as work: at the FPS cap that is the
+// whole frame period whatever the load, and the system would boost all the time. The busiest thread rather than the sum:
+// the update thread goes on with the next frame while the render thread translates this one, so the slower of the two
+// sets the rate (MHGU_ADPF_LOG shows both: their sum above the frame period at the cap says they overlap).
+// Power efficiency (APerformanceHint_setPreferPowerEfficiency, API 35): on, the system may keep the threads on its
+// efficient cores, which a tight frame cannot afford, but which is most of a phone's heat when frames leave time over.
+// So it goes by what the frames need: on after EASY_RUNS seconds or so of frames using under half the target, off at once
+// when they near it (MHGU_ADPF_EFFICIENT=0: never).
+#define _GNU_SOURCE
+#include <android/api-level.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <link.h>
+#include <math.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../config.h"
+#include "../platform.h"
+
+#define LOG(...) fprintf(stderr, __VA_ARGS__)
+
+// <android/performance_hint.h> (API 33-35) and <android/thermal.h> (API 30-31), called through pointers: linked
+// directly, they would keep the app from loading below API 33
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+typedef struct AThermalManager AThermalManager;
+static struct {
+    APerformanceHintManager *(*get_manager)(void);
+    APerformanceHintSession *(*create_session)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
+    int64_t (*preferred_rate)(APerformanceHintManager *);
+    int (*update_target)(APerformanceHintSession *, int64_t);
+    int (*report)(APerformanceHintSession *, int64_t);
+    int (*set_threads)(APerformanceHintSession *, const pid_t *, size_t);  // (API 34)
+    int (*prefer_efficiency)(APerformanceHintSession *, bool);             // (API 35)
+    AThermalManager *(*thermal_manager)(void);                             // (API 30)
+    int (*thermal_status)(AThermalManager *);                              // (API 30)
+    float (*thermal_headroom)(AThermalManager *, int);                     // (API 31)
+} fn;
+static pthread_once_t load_once = PTHREAD_ONCE_INIT;
+
+static void load(void) {
+    void *lib = dlopen("libandroid.so", RTLD_NOW);  // (already loaded: the runtime links it)
+    if (!lib) return;
+#define SYM(f, name) fn.f = (__typeof__(fn.f))dlsym(lib, name)
+    SYM(get_manager, "APerformanceHint_getManager");
+    SYM(create_session, "APerformanceHint_createSession");
+    SYM(preferred_rate, "APerformanceHint_getPreferredUpdateRateNanos");
+    SYM(update_target, "APerformanceHint_updateTargetWorkDuration");
+    SYM(report, "APerformanceHint_reportActualWorkDuration");
+    SYM(set_threads, "APerformanceHint_setThreads");
+    SYM(prefer_efficiency, "APerformanceHint_setPreferPowerEfficiency");
+    SYM(thermal_manager, "AThermal_acquireManager");
+    SYM(thermal_status, "AThermal_getCurrentThermalStatus");
+    SYM(thermal_headroom, "AThermal_getThermalHeadroom");
+#undef SYM
+}
+
+// ---- the threads (each names itself: perf_hint_thread)
+#define MAX_THREADS 8     // (room for translating threads that come and go: entries are never reused)
+#define SUBMIT_FRAMES 8   // a translating thread joins the session once it has submitted in this many frames in a row
+#define CORE (1u << PERF_GAME | 1u << PERF_RENDER)  // (the roles the session is made with)
+typedef struct {
+    pid_t tid;
+    clockid_t clock;              // its CPU time
+    _Atomic unsigned roles;       // PERF_* bits (changed under lock)
+    _Atomic uint32_t submitted;   // the frame (presents) it last submitted in
+    // (the presenting thread's)
+    bool gone;                    // its clock stopped answering: the thread ended
+    bool in;                      // in the session (or the one being made)
+    int streak;                   // not in it: the frames in a row it submitted in (up to SUBMIT_FRAMES)
+    uint64_t last, sum, max;      // its CPU time at the last present; this log period's total and largest frame
+} Thr;
+static Thr thr[MAX_THREADS];
+static _Atomic int nthr;  // entries complete below it
+static _Atomic unsigned roles_known;
+static _Atomic uint32_t presents;  // frames presented so far: the number of the one in progress
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread unsigned t_roles;  // the roles this thread has given already
+static __thread int t_slot = -1;   // its entry in thr (-1: none, the table was full)
+static void role_name(unsigned roles, char *buf, size_t size);
+
+void perf_hint_thread(int role) {
+    unsigned bit = 1u << role;
+    if (t_roles & bit) {  // (every frame after the first: a thread-local load; a translating thread notes the frame)
+        if (role == PERF_SUBMIT && t_slot >= 0)
+            atomic_store_explicit(&thr[t_slot].submitted, atomic_load_explicit(&presents, memory_order_relaxed),
+                                  memory_order_relaxed);
+        return;
+    }
+    t_roles |= bit;
+    pid_t tid = gettid();
+    uint32_t f = atomic_load_explicit(&presents, memory_order_relaxed);
+    pthread_mutex_lock(&lock);
+    int n = atomic_load_explicit(&nthr, memory_order_relaxed), i = 0;
+    while (i < n && thr[i].tid != tid) i++;
+    if (i < n) {
+        atomic_fetch_or(&thr[i].roles, bit);
+    } else if (n < MAX_THREADS && pthread_getcpuclockid(pthread_self(), &thr[n].clock) == 0) {
+        thr[n].tid = tid;
+        atomic_store(&thr[n].roles, bit);
+        atomic_store_explicit(&thr[n].submitted, f - 1, memory_order_relaxed);  // (none yet)
+        atomic_store_explicit(&nthr, n + 1, memory_order_release);
+    } else {
+        i = -1;
+    }
+    if (i >= 0 && role == PERF_SUBMIT) atomic_store_explicit(&thr[i].submitted, f, memory_order_relaxed);
+    t_slot = i;
+    atomic_fetch_or(&roles_known, bit);
+    pthread_mutex_unlock(&lock);
+    if (i >= 0) {  // (MHGU_PERF_THREADNAMES: the thread is named for what it does, "game+render", "submit")
+        char r[32];
+        role_name(atomic_load(&thr[i].roles), r, sizeof r);
+        plat_thread_name(r);
+    }
+}
+
+static void role_name(unsigned roles, char *buf, size_t size) {
+    static const char *const names[] = {"game", "render", "submit"};
+    size_t o = 0;
+    buf[0] = 0;
+    for (int r = 0; r < 3; r++)
+        if ((roles & (1u << r)) && o < size) o += (size_t)snprintf(buf + o, size - o, "%s%s", o ? "+" : "", names[r]);
+}
+
+// "game 1234, render+submit 1235" (the entries in mask)
+static void thread_list(unsigned mask, char *buf, size_t size) {
+    size_t o = 0;
+    buf[0] = 0;
+    for (int i = 0; i < MAX_THREADS && o < size; i++) {
+        if (!(mask >> i & 1)) continue;
+        char r[32];
+        role_name(atomic_load(&thr[i].roles), r, sizeof r);
+        o += (size_t)snprintf(buf + o, size - o, "%s%s %d", o ? ", " : "", r, (int)thr[i].tid);
+    }
+}
+
+static bool alive(Thr *t) {  // (the presenting thread) its clock still answers: the thread has not ended
+    struct timespec ts;
+    if (!t->gone && clock_gettime(t->clock, &ts) != 0) t->gone = true;
+    return !t->gone;
+}
+
+// ---- the session
+static _Atomic(APerformanceHintSession *) session;  // (published by the maker once made)
+static _Atomic int unavailable;                      // there will be none: MHGU_ADPF=0, below API 33, refused
+// (the presenting thread's)
+static bool making;      // the maker has been started
+static int64_t target_ns;
+static int pct = 100, log_on = -1;
+static bool pct_given;          // MHGU_ADPF_TARGET
+static bool adpf70;             // MHGU_PERF_ADPF70
+static bool efficient_relaxed;  // MHGU_PERF_EFFICIENT
+#define HIGH_HEAT_PCT 70        // (v11) the high heat limit's target, without MHGU_ADPF_TARGET: the clocks raised sooner
+#define NO_LIMIT_PCT 50         // (1.2) No limit's: sooner still
+static _Atomic int heat_limit;  // (v11, 1.2) perf_set_heat_limit: 0 normal, 1 high, 2 none
+static struct { int n; int32_t tids[MAX_THREADS]; char list[200]; } mk;  // the maker's threads (set before it starts)
+
+static float live_fps(void) {
+    float fps = config_live_fps();
+    return fps >= 1.0f ? fps : 60.0f;  // (the settings not read yet)
+}
+
+// The target's share of the frame period: MHGU_ADPF_TARGET's, or 100 %; with MHGU_PERF_ADPF70, 70 % at 60 FPS and below
+static int target_pct(float fps) {
+    const int limit = atomic_load_explicit(&heat_limit, memory_order_relaxed);
+    if (!pct_given && limit) return limit == 2 ? NO_LIMIT_PCT : HIGH_HEAT_PCT;  // (v11, 1.2)
+    return adpf70 && !pct_given && fps < 60.5f ? 70 : pct;
+}
+
+static int64_t frame_target(void) {
+    float fps = live_fps();
+    return (int64_t)(1e9 / fps * target_pct(fps) / 100.0);
+}
+
+static void *make_session(void *arg) {
+    (void)arg;
+    plat_thread_name("adpf-session");
+    pthread_once(&load_once, load);
+    int n = mk.n;
+    APerformanceHintManager *m = NULL;
+    if (!fn.get_manager || !fn.create_session || !fn.update_target || !fn.report) {
+        LOG("[perf] ADPF unavailable: Android API %d (performance hint sessions are API 33)\n", android_get_device_api_level());
+    } else if (!(m = fn.get_manager())) {
+        LOG("[perf] ADPF unavailable: no performance hint manager\n");
+    } else {
+        APerformanceHintSession *s = n ? fn.create_session(m, mk.tids, (size_t)n, target_ns) : NULL;
+        if (s) {
+            if (fn.prefer_efficiency) fn.prefer_efficiency(s, false);
+            LOG("[perf] ADPF session: %d thread%s (%s), target %.2f ms\n", n, n == 1 ? "" : "s", mk.list, target_ns / 1e6);
+            atomic_store_explicit(&session, s, memory_order_release);
+            return NULL;
+        }
+        // (-1: this device's power HAL has no hint sessions)
+        LOG("[perf] ADPF unavailable: no session given for %s (Android API %d, preferred update rate %lld ns)\n", mk.list,
+            android_get_device_api_level(), fn.preferred_rate ? (long long)fn.preferred_rate(m) : 0ll);
+    }
+    atomic_store_explicit(&unavailable, 1, memory_order_relaxed);
+    return NULL;
+}
+
+// The session's threads set again (APerformanceHint_setThreads, API 34): those it has, a game or render thread new
+// since, the translating threads that submitted in SUBMIT_FRAMES frames in a row; none that ended. Below API 34, or
+// refused: it keeps the ones it has, and this isn't tried again.
+static void regroup(APerformanceHintSession *s, int n) {
+    static bool stuck;
+    if (stuck) return;
+    pid_t tids[MAX_THREADS];
+    int k = 0;
+    unsigned mask = 0;
+    for (int i = 0; i < n; i++) {
+        Thr *t = &thr[i];
+        if ((t->in || (atomic_load(&t->roles) & CORE) || t->streak >= SUBMIT_FRAMES) && alive(t))
+            tids[k++] = t->tid, mask |= 1u << i;
+    }
+    char list[200];
+    thread_list(mask, list, sizeof list);
+    int r = fn.set_threads && k ? fn.set_threads(s, tids, (size_t)k) : -1;
+    if (!fn.set_threads)
+        LOG("[perf] ADPF session keeps its threads: no APerformanceHint_setThreads below API 34 (for %s)\n", list);
+    else if (r)
+        LOG("[perf] ADPF session keeps its threads: %s not taken (%d)\n", list, r);
+    else
+        LOG("[perf] ADPF session: %d thread%s (%s)\n", k, k == 1 ? "" : "s", list);
+    if (r) { stuck = true; return; }
+    for (int i = 0; i < n; i++) thr[i].in = mask >> i & 1;
+}
+
+// MHGU_ADPF_LOG: the period's frames, reported work, each thread's CPU time per frame, thermal state
+static void log_frame(uint64_t work, bool have_session) {
+    static uint64_t t0, frames, work_sum, work_max;
+    static AThermalManager *tm;
+    static bool tm_tried;
+    frames++, work_sum += work;
+    if (work > work_max) work_max = work;
+    uint64_t now = plat_now_ns();
+    if (!t0) t0 = now;
+    if (now - t0 < 2000000000ull) return;
+    char line[600];
+    int o = snprintf(line, sizeof line, "[perf] 2s: %llu frames, work %.2f ms avg %.2f max, target %.2f ms%s |",
+                     (unsigned long long)frames, work_sum / 1e6 / frames, work_max / 1e6,
+                     (have_session ? target_ns : frame_target()) / 1e6, have_session ? "" : " (no session)");
+    int n = atomic_load_explicit(&nthr, memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        char r[32];
+        role_name(atomic_load(&thr[i].roles), r, sizeof r);
+        if (o < (int)sizeof line - 80)
+            o += snprintf(line + o, sizeof line - o, " %s %d%s %.2f/%.2f", r, (int)thr[i].tid,
+                          thr[i].gone ? " (gone)" : have_session && !thr[i].in ? " (not in session)" : "",
+                          thr[i].sum / 1e6 / frames, thr[i].max / 1e6);
+        thr[i].sum = thr[i].max = 0;
+    }
+    if (!tm_tried) {  // (thermal service: a binder call, only while this log is on)
+        tm_tried = true;
+        pthread_once(&load_once, load);
+        if (fn.thermal_manager) tm = fn.thermal_manager();
+    }
+    if (tm && o < (int)sizeof line - 80) {
+        float h = fn.thermal_headroom ? fn.thermal_headroom(tm, 0) : NAN;  // (1.0: throttled hard, severe status)
+        o += snprintf(line + o, sizeof line - o, " | thermal headroom %.2f, status %d", h,
+                      fn.thermal_status ? fn.thermal_status(tm) : -1);
+    }
+    LOG("%s\n", line);
+    t0 = now, frames = work_sum = work_max = 0;
+}
+
+#define EASY_FRAMES 60  // (frames looked at together)
+#define EASY_RUNS 5     // (of them in a row, all easy, before the efficient cores)
+#define EASY_RUNS_MAX 80
+#define LONE_QUIET 30   // (MHGU_PERF_EFFICIENT) windows in a row with no frame over the target before one is forgiven
+// A phone whose frames are easy on the fast cores but not on the efficient ones went back and forth all the time
+// (a Unisoc T606: about 30 times in one session, each a few slow frames): each time they did not last a minute, the
+// next try waits twice as long.
+// MHGU_PERF_EFFICIENT: a frame over the target on its own (a quest's departure, a load: none in the LONE_QUIET windows
+// before, the window's average under half) neither turns them off nor keeps them from coming, and an easy window may have
+// one frame over 80 %. Without it the Moto g06's quest departure turned them off, and at the camp (10-13 ms of 33.3) they
+// never came back in 9 minutes: every frame of 10 windows in a row had to stay under 80 %. Two frames over the target in
+// a window, or another within LONE_QUIET windows (a minute at 30 FPS), still turn them off at once, as an average over
+// 70 % does: one that comes back is not a one-off, and on the efficient cores it would be a dropped frame each time.
+static void efficiency_follow(APerformanceHintSession *s, int64_t work) {
+    static int frames, easy_runs, off = -1, need = EASY_RUNS, over, quiet = LONE_QUIET;
+    static int64_t sum, longest, second;
+    static bool efficient;
+    static uint64_t on_since;
+    if (off < 0) {
+        const char *e = getenv("MHGU_ADPF_EFFICIENT");
+        off = !fn.prefer_efficiency || (e && !strcmp(e, "0"));
+        if (!off && e && !strcmp(e, "force")) {
+            fn.prefer_efficiency(s, true);
+            LOG("[perf] efficient cores on, and held (MHGU_ADPF_EFFICIENT=force: a test)\n");
+            off = 1;
+        }
+    }
+    if (off) return;
+    if (atomic_load_explicit(&heat_limit, memory_order_relaxed)) {  // (v11, 1.2: high or none, never the efficient cores;
+                                                                    // back from them at once)
+        frames = easy_runs = over = 0, sum = longest = second = 0;
+        if (efficient) {
+            efficient = false;
+            fn.prefer_efficiency(s, false);
+            LOG("[perf] efficient cores off (the heat limit, high or none)\n");
+        }
+        return;
+    }
+    // (MHGU_PERF_ADPF70: the frame period, of which the session's target is a share, as the MH4U port does; else the
+    // target, as before)
+    int64_t target = adpf70 ? (int64_t)(1e9 / live_fps()) : target_ns;
+    sum += work;
+    if (work > longest) second = longest, longest = work;
+    else if (work > second) second = work;
+    over += work > target;
+    if (++frames < EASY_FRAMES) return;
+    int64_t avg = sum / frames;
+    bool tight, easy;
+    if (efficient_relaxed) {
+        bool lone = over == 1 && quiet >= LONE_QUIET && avg < target / 2;
+        tight = avg > target * 7 / 10 || (over && !lone);
+        easy = avg < target / 2 && second < target * 8 / 10 && (!over || lone);
+        if (lone && log_on)
+            LOG("[perf] one frame of %.1f ms over the target (%.1f), alone: let pass (efficient cores %s)\n", longest / 1e6,
+                target / 1e6, efficient ? "on" : "off");
+        quiet = over ? 0 : quiet < LONE_QUIET ? quiet + 1 : quiet;
+    } else {
+        tight = avg > target * 7 / 10 || longest > target;
+        easy = avg < target / 2 && longest < target * 8 / 10;
+    }
+    easy_runs = easy ? easy_runs + 1 : 0;
+    frames = over = 0, sum = longest = second = 0;
+    bool want = tight ? false : efficient || easy_runs >= need;
+    if (want == efficient) return;
+    efficient = want;
+    fn.prefer_efficiency(s, want);
+    uint64_t now = plat_now_ns();
+    if (want) on_since = now, easy_runs = 0;
+    else if (now - on_since < 60000000000ull) need = need * 2 > EASY_RUNS_MAX ? EASY_RUNS_MAX : need * 2;
+    else need = EASY_RUNS;
+    // (a window on them that averaged more than the frame period: every frame of it late, not a few. An Infinix Smart 10
+    // (Unisoc T7250) in a hunt: 11.7 ms on the fast cores, 33.6 of 33.3 on the efficient ones, and each later try two
+    // more seconds of dropped frames. They don't hold this rate there: no more tries this session)
+    int64_t period = (int64_t)(1e9 / live_fps());
+    bool never = !want && avg > period;
+    LOG("[perf] efficient cores %s (work %.1f ms of %.1f)%s\n", want ? "on" : "off", avg / 1e6, target / 1e6,
+        want ? "" : never ? ": over the frame period on them, not tried again this session"
+                  : need > EASY_RUNS ? ": the next try waits longer" : "");
+    if (never) off = 1;
+}
+
+// Once a minute (and at the first present): the process's memory map entries against vm.max_map_count, its resident
+// memory and the system's available memory. Games that close after 5 to 15 minutes (PowerVR, a 3 GB phone) ran out of
+// map entries (an mprotect said "out of memory" on a phone with 11 GB) or of memory: this shows whether either grows.
+static long count_lines(const char *path, long *bytes) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[16384];
+    long n = 0, total = 0;
+    ssize_t r;
+    while ((r = read(fd, buf, sizeof buf)) > 0) {
+        total += r;
+        for (ssize_t i = 0; i < r; i++) n += buf[i] == '\n';
+    }
+    close(fd);
+    if (bytes) *bytes = total;
+    return n;
+}
+
+static long kb_field(const char *path, const char *name) {
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    char line[256];
+    long v = -1;
+    size_t len = strlen(name);
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, name, len)) { v = atol(line + len); break; }
+    fclose(f);
+    return v;
+}
+
+// (the error screen's log: what the minute's line says, now; open / read only, nothing that allocates)
+void perf_mem_report(void) {
+    long maps = count_lines("/proc/self/maps", NULL), rss = -1;
+    char buf[4096];
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t r = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (r > 0) {
+            buf[r] = 0;
+            const char *p = strstr(buf, "VmRSS:");
+            if (p) rss = atol(p + 6);
+        }
+    }
+    fprintf(stderr, "[mem] at the error: %ld map entries, resident %ld MB\n", maps, rss / 1024);
+}
+
+// (1.0.1) The heat, once a minute after the [mem] line: the system's thermal status and headroom (API 30 / 31), the
+// battery's temperature, each CPU cluster's clock (now, the most it may take now, its own most: a thermal cap lowers the
+// second) and the GPU's where the system lets an app read it. Players' "the FPS fall after a while and come back when the
+// menu opens" (M10 of 1.0: Helio G70 / G85 with a Mali-G52 MC2, four of them) is heat or not by this line; every file is
+// read only, and one an app may not read is left out.
+static long read_long(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char b[64];
+    ssize_t r = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (r <= 0) return -1;
+    b[r] = 0;
+    const char *p = b;
+    while (*p && (*p < '0' || *p > '9') && *p != '-') p++;  // (MediaTek's GED: "idx, freq")
+    const char *comma = strchr(b, ',');
+    if (comma && comma[1]) p = comma + 1;
+    return atol(p);
+}
+
+#define GPU_READ(p) read_long(p)
+#include <dirent.h>
+
+// (1.0.1, diag) The GPU's clock in MHz, -1 when no source here can be read: Adreno's kgsl (Hz), the kernel's gpu_clock
+// (MHz: Samsung's, some Qualcomm's), MediaTek's GED (KHz, "idx, freq"), a Mali's misc device (Hz), and else the first
+// devfreq device whose name says it is the GPU (mali, gpu, g3d, kgsl, pvr: Hz; a Unisoc's or a MediaTek's Mali is one).
+// The source found is kept; none found is looked for again only every tenth time.
+static long gpu_mhz(void) {
+    static char path[160];
+    static int scale;  // what turns the file's number into MHz: 1 MHz, 1000 KHz, 1000000 Hz
+    static int misses;
+    if (!path[0]) {
+        if (misses++ % 10) return -1;
+        static const struct { const char *p; int scale; } known[] = {
+            {"/sys/class/kgsl/kgsl-3d0/gpuclk", 1000000}, {"/sys/kernel/gpu/gpu_clock", 1},
+            {"/sys/kernel/ged/hal/current_freqency", 1000}, {"/sys/class/misc/mali0/device/cur_freq", 1000000}};
+        for (size_t i = 0; i < sizeof known / sizeof known[0] && !path[0]; i++)
+            if (GPU_READ(known[i].p) > 0) snprintf(path, sizeof path, "%s", known[i].p), scale = known[i].scale;
+        DIR *d = path[0] ? NULL : opendir("/sys/class/devfreq");
+        for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+            const char *n = e->d_name;
+            if (!strstr(n, "mali") && !strstr(n, "gpu") && !strstr(n, "g3d") && !strstr(n, "kgsl") && !strstr(n, "pvr")) continue;
+            if (strstr(n, "bw") || strstr(n, "bus")) continue;  // (a GPU's memory bus, as Qualcomm's gpubw: not its clock)
+            char p[160];
+            snprintf(p, sizeof p, "/sys/class/devfreq/%s/cur_freq", n);
+            if (GPU_READ(p) > 0) { snprintf(path, sizeof path, "%s", p); scale = 1000000; break; }
+        }
+        if (d) closedir(d);
+        if (!path[0]) return -1;
+    }
+    long v = GPU_READ(path);
+    return v > 0 ? v / scale : -1;
+}
+
+// (1.0.1, diag) the battery's temperature as the app's Java side last had it (Diag.java, ACTION_BATTERY_CHANGED, through
+// platform/android.c Diag.nativeBattery): where the sysfs file can't be read (a Galaxy, a Moto). INT_MIN: not known.
+extern int diag_battery_tenths(void);
+
+static void heat_line(void) {
+    static AThermalManager *tm;
+    static bool tm_tried;
+    if (!tm_tried) {  // (a binder call: once)
+        tm_tried = true;
+        pthread_once(&load_once, load);
+        if (fn.thermal_manager) tm = fn.thermal_manager();
+    }
+    char line[512];
+    int o = snprintf(line, sizeof line, "[perf] heat:");
+    if (tm && fn.thermal_status) o += snprintf(line + o, sizeof line - o, " thermal status %d", fn.thermal_status(tm));
+    if (tm && fn.thermal_headroom) {
+        float h = fn.thermal_headroom(tm, 0);  // (1.0: the system slows the phone down; NaN: not known)
+        if (h == h) o += snprintf(line + o, sizeof line - o, ", headroom %.2f", h);
+    }
+    // (1.0.1: a value that can't be read says "?", never a number: -1 read as -0.1 C or "allowed 0" before)
+    long bt = read_long("/sys/class/power_supply/battery/temp");
+    if (bt == -1 || bt <= -400 || bt >= 1500) bt = diag_battery_tenths();  // (read_long: -1 when unreadable)
+    if (bt > -400 && bt < 1500) o += snprintf(line + o, sizeof line - o, ", battery %.1f C", bt / 10.0);
+    else o += snprintf(line + o, sizeof line - o, ", battery ? C");
+    // the CPU clusters (a policy per cluster: policy0, policy4, policy6, policy7...), MHz now / allowed / its most
+    int nclu = 0;
+    for (int c = 0; c < 16 && o < (int)sizeof line - 40; c++) {
+        char p[96];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", c);
+        long cur = read_long(p);
+        if (cur <= 0) continue;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", c);
+        long cap = read_long(p);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq", c);
+        long top = read_long(p);
+        char capt[16] = "?", topt[16] = "?";
+        if (cap > 0) snprintf(capt, sizeof capt, "%ld", cap / 1000);
+        if (top > 0) snprintf(topt, sizeof topt, "%ld", top / 1000);
+        o += snprintf(line + o, sizeof line - o, "%s%ld/%s/%s", nclu++ ? ", " : "; CPU MHz now/allowed/most: ", cur / 1000, capt, topt);
+    }
+    // the GPU's clock (gpu_mhz: the first source this phone lets an app read; "?" when none)
+    long gpu = gpu_mhz();
+    if (gpu > 0) o += snprintf(line + o, sizeof line - o, "; GPU MHz now %ld", gpu);
+    else o += snprintf(line + o, sizeof line - o, "; GPU MHz ?");
+    LOG("%s\n", line);
+}
+
+// (1.0.1, diag) The build ids of the port's libraries and of the GPU driver's, once (the first [mem] line, off the game's
+// threads): a crash's backtrace gives "libmain.so+<offset>"; with the build id, the offset is turned into a function with
+// the very build that ran, and a driver's id tells one driver build from another of the same version number.
+static int build_id_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct { char *line; int o, cap; } *out = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    bool ours = !strcmp(base, "libmain.so") || !strcmp(base, "libmhgugame.so") || !strcmp(base, "libSDL3.so") ||
+                !strcmp(base, "libmhguffmpeg.so") || !strcmp(base, "libc++_shared.so");
+    bool gpu = strstr(base, "vulkan") || strstr(base, "GLES") || strstr(base, "adreno") || strstr(base, "mali") ||
+               strstr(base, "pvr") || strstr(base, "usc") || strstr(base, "glnext") || strstr(base, "mesa");
+    if ((!ours && !gpu) || out->o > out->cap - 120) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE) continue;
+        const char *p = (const char *)(uintptr_t)(info->dlpi_addr + ph->p_vaddr), *end = p + ph->p_memsz;
+        while (p + sizeof(ElfW(Nhdr)) <= end) {
+            const ElfW(Nhdr) *nh = (const ElfW(Nhdr) *)(const void *)p;
+            const char *nname = p + sizeof *nh, *desc = nname + ((nh->n_namesz + 3) & ~3u);
+            if (desc + nh->n_descsz > end) break;
+            if (nh->n_type == NT_GNU_BUILD_ID && nh->n_namesz == 4 && !memcmp(nname, "GNU", 4)) {
+                out->o += snprintf(out->line + out->o, out->cap - out->o, "%s %s ", out->o > 18 ? "," : "", base);
+                for (unsigned k = 0; k < nh->n_descsz && k < 20 && out->o < out->cap - 3; k++)
+                    out->o += snprintf(out->line + out->o, out->cap - out->o, "%02x", (unsigned char)desc[k]);
+                return 0;
+            }
+            p = desc + ((nh->n_descsz + 3) & ~3u);
+        }
+    }
+    return 0;
+}
+
+static void build_ids_line(void) {
+    char line[1500];
+    struct { char *line; int o, cap; } out = {line, 0, (int)sizeof line};
+    out.o = snprintf(line, sizeof line, "[app] build ids:");
+    dl_iterate_phdr(build_id_cb, &out);
+    LOG("%s\n", line);
+}
+
+static sem_t mem_sem;       // (MHGU_PERF_MEMTHREAD) a line is due
+static bool mem_threaded;   // the mem thread writes the lines (set once, before the first)
+
+// The line itself (the presenting thread's, or with MHGU_PERF_MEMTHREAD the mem thread's: one of them for a whole run)
+static void mem_line(void) {
+    static long max_maps = -1, first_maps = -1, first_rss = -1;
+    uint64_t t0 = plat_now_ns();
+    if (max_maps < 0) {
+        FILE *f = fopen("/proc/sys/vm/max_map_count", "re");
+        if (f) { if (fscanf(f, "%ld", &max_maps) != 1) max_maps = 0; fclose(f); }
+        if (max_maps < 0) max_maps = 0;
+    }
+    long maps = count_lines("/proc/self/maps", NULL);
+    long rss = kb_field("/proc/self/status", "VmRSS:"), avail = kb_field("/proc/meminfo", "MemAvailable:");
+    if (first_maps < 0) first_maps = maps, first_rss = rss;
+    // (resident: the process's own memory, the files it maps (the game's code: pages the system can drop and read again)
+    // and shared memory)
+    long anon = kb_field("/proc/self/status", "RssAnon:"), file = kb_field("/proc/self/status", "RssFile:"),
+         shmem = kb_field("/proc/self/status", "RssShmem:");
+    void vk_mem_summary(char *out, size_t size);  // (nvn/vulkan/device.c)
+    char gpu[192];
+    vk_mem_summary(gpu, sizeof gpu);
+    char of[32] = "";  // (apps may not read vm.max_map_count: 65530 is the kernel's default)
+    if (max_maps > 0) snprintf(of, sizeof of, " of %ld", max_maps);
+    LOG("[mem] %ld map entries%s (%+ld since the start), resident %ld MB (%+ld; own %ld, files %ld, shared %ld), the system's "
+        "available %ld MB%s\n",
+        maps, of, maps - first_maps, rss / 1024, (rss - first_rss) / 1024, anon / 1024, file / 1024, shmem / 1024, avail / 1024, gpu);
+    heat_line();
+    static bool ids_told;
+    if (!ids_told) ids_told = true, build_ids_line();
+    if (__atomic_load_n(&log_on, __ATOMIC_RELAXED) > 0)  // (MHGU_ADPF_LOG: what reading it cost the thread)
+        LOG("[mem] that line took %.2f ms of the %s thread\n", (plat_now_ns() - t0) / 1e6, mem_threaded ? "mem" : "presenting");
+}
+
+// MHGU_PERF_MEMTHREAD: the line on a thread of its own, at nice 10, when the presenting thread says it is time (as the
+// MH4U port does). Reading /proc/self/maps has the kernel write out its thousands of lines (7,685 at the Moto g06's camp)
+// under the process's memory map lock, which the write tracking's faults and mprotects take too: a stall on the game's
+// update thread once a minute, there.
+static void *mem_thread(void *arg) {
+    (void)arg;
+    plat_thread_name("mem");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);  // (nothing waits for it)
+    for (;;) {
+        if (sem_wait(&mem_sem) != 0) {
+            if (errno == EINTR) continue;
+            return NULL;  // (never seen: no more lines rather than a thread turning on a failed wait)
+        }
+        mem_line();
+    }
+}
+
+static void mem_watch(void) {
+    static uint64_t next;
+    static uint64_t every;  // (MHGU_MEM_LOG=<seconds>, test runs: more often than every minute)
+    if (!every) {
+        const char *e = getenv("MHGU_MEM_LOG");
+        every = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 60) * 1000000000ull;
+        e = getenv("MHGU_PERF_MEMTHREAD");
+        pthread_t th;
+        if ((e ? atoi(e) > 0 : 1) && sem_init(&mem_sem, 0, 0) == 0 && pthread_create(&th, NULL, mem_thread, NULL) == 0) {
+            pthread_detach(th);
+            mem_threaded = true;
+        }
+    }
+    uint64_t now = plat_now_ns();
+    if (now < next) return;
+    next = now + every;
+    if (mem_threaded) sem_post(&mem_sem);
+    else mem_line();
+}
+
+// (1.0.2, a test: MHGU_ADPF_RENEW=<seconds>, 5 or more; unset or 0 off) The same target sent to the session again every so many
+// seconds. A realme (Helio G70, Android 11) had its big cores' allowed clock at 998 of 2000 MHz from the start, with no
+// heat (battery 30-35 C, thermal status 0), and back at 2000 for good once the app lost the focus and got it again (the
+// notification bar pulled down); the FPS fell with it (GU#262, Discord "Helio G70"). Whether asking again from the app
+// does what the focus did is what this tries, on phones with a session (API 33 and later; that realme has none). The
+// log's [perf] heat lines show the allowed clocks each minute.
+static void renew(APerformanceHintSession *s) {
+    static int every = -1;
+    static uint64_t last;
+    static unsigned sent, told;
+    if (every < 0) {
+        const char *e = getenv("MHGU_ADPF_RENEW");
+        every = e ? atoi(e) : 0;
+        every = every <= 0 ? 0 : every < 5 ? 5 : every;
+        if (every) LOG("[perf] MHGU_ADPF_RENEW=%d: the ADPF target sent again every %d s (a test)\n", every, every);
+    }
+    if (!every) return;
+    uint64_t now = plat_now_ns();
+    if (!last) last = now;
+    if (now - last < (uint64_t)every * 1000000000ull) return;
+    last = now;
+    if (!s) {
+        if (!told++) LOG("[perf] MHGU_ADPF_RENEW: no ADPF session to send it to\n");
+        return;
+    }
+    int r = fn.update_target(s, target_ns);
+    if (r || ++sent <= 3 || sent % 20 == 0)
+        LOG("[perf] ADPF target %.2f ms sent again (%u times)%s\n", target_ns / 1e6, sent, r ? ": not taken" : "");
+}
+
+void perf_hint_frame(void) {
+    perf_hint_thread(PERF_RENDER);
+    mem_watch();
+    if (log_on < 0) {  // (the first present: the environment, and v11's Heat limit as heat_limit.txt has it)
+        perf_set_heat_limit(config_heat_limit());
+        const char *e = getenv("MHGU_ADPF_LOG");
+        log_on = e && *e && strcmp(e, "0") != 0;
+        e = getenv("MHGU_ADPF_TARGET");
+        if (e && atoi(e) > 0) pct = atoi(e) < 25 ? 25 : atoi(e) > 400 ? 400 : atoi(e), pct_given = true;
+        e = getenv("MHGU_PERF_ADPF70");
+        adpf70 = !e || !*e || atoi(e) > 0;  // (on by default since the watts were measured: MHGU_PERF_ADPF70=0 turns it off)
+        e = getenv("MHGU_PERF_EFFICIENT");
+        efficient_relaxed = e && atoi(e) > 0;
+        if (adpf70 || efficient_relaxed)
+            LOG("[perf] %s%s%s\n", adpf70 ? "MHGU_PERF_ADPF70: the target 70 % of the frame period at 60 FPS and below" : "",
+                adpf70 && efficient_relaxed ? "; " : "",
+                efficient_relaxed ? "MHGU_PERF_EFFICIENT: a frame over the target on its own is let pass" : "");
+        e = getenv("MHGU_ADPF");
+        if (e && !strcmp(e, "0")) {
+            LOG("[perf] ADPF off (MHGU_ADPF=0)\n");
+            atomic_store_explicit(&unavailable, 1, memory_order_relaxed);
+        }
+    }
+    APerformanceHintSession *s = atomic_load_explicit(&session, memory_order_acquire);
+    int n = atomic_load_explicit(&nthr, memory_order_acquire);
+    // (the frame that ends here: the number the translating threads noted while it ran)
+    uint32_t f = atomic_fetch_add_explicit(&presents, 1, memory_order_relaxed);
+    renew(s);  // (a test, off unless given: above)
+    if (!s && !making && !atomic_load_explicit(&unavailable, memory_order_relaxed) &&
+        (atomic_load_explicit(&roles_known, memory_order_acquire) & CORE) == CORE) {
+        // (the update thread's first frame came: the session is made with the game and render threads, those still
+        // running; a translating thread joins it later, once it has shown it works in every frame)
+        making = true;
+        target_ns = frame_target();
+        unsigned mask = 0;
+        mk.n = 0;
+        for (int i = 0; i < n; i++)
+            if ((atomic_load(&thr[i].roles) & CORE) && alive(&thr[i]))
+                thr[i].in = true, mask |= 1u << i, mk.tids[mk.n++] = thr[i].tid;
+        thread_list(mask, mk.list, sizeof mk.list);
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &a, make_session, NULL) != 0)
+            atomic_store_explicit(&unavailable, 1, memory_order_relaxed);
+        pthread_attr_destroy(&a);
+    }
+    if (!s && !log_on) return;
+    // the frame's work: the busiest session thread's CPU time since the last present (without a session yet: any's)
+    uint64_t work = 0;
+    bool again = false;  // the session's threads to be set again (regroup)
+    for (int i = 0; i < n; i++) {
+        Thr *t = &thr[i];
+        struct timespec ts;
+        if (t->gone) continue;
+        if (clock_gettime(t->clock, &ts) != 0) { t->gone = true; again |= t->in; continue; }
+        uint64_t c = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, d = t->last ? c - t->last : 0;
+        t->last = c;
+        t->sum += d;
+        if (d > t->max) t->max = d;
+        if (d > work && (!s || t->in)) work = d;
+        if (!s || t->in) continue;
+        if (atomic_load(&t->roles) & CORE) again = true;  // (a game or render thread new since the session was made)
+        else if (atomic_load_explicit(&t->submitted, memory_order_relaxed) != f) t->streak = 0;
+        else if (t->streak < SUBMIT_FRAMES && ++t->streak == SUBMIT_FRAMES) again = true;  // (one of every frame's now)
+    }
+    if (s && work) efficiency_follow(s, (int64_t)work);
+    if (s) {
+        int64_t tgt = frame_target();  // (the settings' FPS changed: the target follows)
+        if (tgt != target_ns) {
+            int r = fn.update_target(s, tgt);
+            if (r) LOG("[perf] ADPF target %.2f ms not taken (%d)\n", tgt / 1e6, r);
+            else if (log_on) LOG("[perf] ADPF target %.2f ms\n", tgt / 1e6);
+            target_ns = tgt;
+        }
+        if (again) regroup(s, n);
+        if (work) fn.report(s, (int64_t)work);
+    }
+    if (log_on) log_frame(work, s != NULL);
+}
+
+// (v11, B8; 1.2) the settings' Heat limit (heat_limit.txt beside mhgurecomp.ini, config.c config_heat_limit): high, a
+// device with a fan, keeps the frames before the heat: never the efficient cores, the target HIGH_HEAT_PCT of the period;
+// none, No limit, eases off for no heat at all (the player's own risk): the same at NO_LIMIT_PCT
+void perf_set_heat_limit(int level) {
+    level = level == 2 ? 2 : level == 1 ? 1 : 0;
+    if (atomic_exchange_explicit(&heat_limit, level, memory_order_relaxed) != level)
+        LOG("[perf] heat limit %s\n",
+            level == 2 ? "none (No limit, the player's own risk): no efficient cores, the clocks raised soonest; the "
+                         "system's and the maker's own thermal limits still apply"
+            : level == 1 ? "high (a device with a fan): no efficient cores, the clocks raised sooner" : "normal");
+}

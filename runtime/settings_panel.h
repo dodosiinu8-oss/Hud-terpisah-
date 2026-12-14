@@ -1,0 +1,71 @@
+#pragma once
+#include <stdbool.h>
+// Called only by the overlay's game-thread frame builder.
+void settings_panel(bool *open);
+// (game thread) the menu is closed: its state let go, nothing drawn (the overlay, before its ImGui frame begins)
+void settings_panel_idle(void);
+// (game thread) the credits are on the screen now or about to be: the overlay draws a frame for them
+bool settings_panel_credits_up(void);
+// (host event thread, C too) a finger put on the screen or a mouse button pressed: the credits, if they are up, fade out
+#ifdef __cplusplus
+extern "C"
+#endif
+void settings_panel_credits_tap(void);
+#ifdef __cplusplus
+struct ImDrawData;
+// After ImGui::Render, the same thread: what of the menu is fading out (a desktop's: closed, it takes no input) goes into
+// the frame's draw data; while something is, settings_panel_fading says so and the overlay keeps drawing frames
+void settings_panel_after_render(ImDrawData *draw_data);
+bool settings_panel_fading(void);
+#endif
+
+void settings_panel_request_close(void); // Thread-safe request; consumed by the game frame.
+bool settings_panel_confirming(void);
+// Any thread, C too: a confirmation the menu opens at its next frame (a desktop's dialogs answer on their own thread:
+// runtime/pc_actions.c)
+// SETTINGS_VIEW_GAME_TEXT: the menu's keyboard view for the game's text entry (the hunter's name...), as the touch
+// controls' Keyboard plate asks while one is open (runtime/touch.cpp): its text goes into the entry, Accept confirms it,
+// and leaving the view closes the menu
+// SETTINGS_VIEW_CHAT: the menu's chat page (the chat button over the game: runtime/chat_port.cpp)
+enum { SETTINGS_VIEW_IMPORT_SAVE = 1, SETTINGS_VIEW_RESTART = 2, SETTINGS_VIEW_GAME_TEXT = 3, SETTINGS_VIEW_CHAT = 4 };
+#ifdef __cplusplus
+extern "C"
+#endif
+void settings_panel_request_view(int view);
+// Any thread, C too: true once the one-time notice about playing online was closed (now or in an earlier session:
+// [Multiplayer] OnlineNoticeShown); false: it is asked for, naming that hub server, and shows as soon as it can.
+// runtime/net/ldn.c asks before anything reaches a hub server.
+#ifdef __cplusplus
+extern "C"
+#endif
+bool settings_panel_online_ok(const char *server);
+// (1.1) Any thread, C too: the game reaches a hub server (the online notice closed). Once a session, if mods or cheats are
+// on and [Multiplayer] ModsWarning is, a card names them and offers to turn the cheats off; the game goes on meanwhile
+#ifdef __cplusplus
+extern "C"
+#endif
+void settings_panel_mods_online(void);
+
+void settings_panel_before_frame(bool open); // Own navigation keys before ImGui NewFrame.
+void settings_panel_request_back(void); // F1 / chord: same one-level back route.
+// (1.0.2, after tabarong's floating chat) The chat window afloat (any thread): played by touch with no controller in hand,
+// on the chat's lines or Say something, it floats over the game, which goes on with the touch controls drawn and working
+// round it (the menu doesn't hold the game then: overlay.cpp). A finger is the window's only where
+// settings_panel_chat_claims says (fx, fy: fractions of the screen) - its header and tabs, the text and Send, a friend's
+// arrows, the grip, a row that does something, the lines' scroll strip -; anywhere else the game's (touch.cpp).
+// settings_panel_chat_typing: Say something is being typed in it. settings_panel_chat_request: SETTINGS_CHAT_CLOSE closes
+// it and the phone's keyboard (a tap away from it while typing, the chat button again), SETTINGS_CHAT_TO_MENU leaves it for
+// the menu (the settings button)
+enum { SETTINGS_CHAT_CLOSE = 1, SETTINGS_CHAT_TO_MENU = 2 };
+bool settings_panel_chat_floating(void);
+bool settings_panel_chat_typing(void);
+bool settings_panel_chat_claims(float fx, float fy);
+void settings_panel_chat_request(int what);
+bool settings_panel_dirty(void); // Atomic for the host close-event handler.
+int settings_panel_theme(void); // THEME_*: the one picked in the menu while it is open, else the saved one (game frame).
+bool settings_panel_key(int scancode); // Choosing a key (keybind, chat): takes the key pressed (host event thread).
+bool settings_panel_mouse(int button); // Choosing a keybind: takes the mouse button pressed away from the menu's rows.
+bool settings_panel_wheel(int notches); // Choosing a keybind: takes the wheel turned (> 0 up) as Wheel Up / Down.
+// (game frame) The thank-you is open: the overlay counts it as a menu open, so every input goes to it, none to the game.
+// (settings_panel_credits_up covers it too: the overlay draws frames while it waits after the credits, shows or fades out)
+bool settings_panel_modal(void);
