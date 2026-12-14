@@ -1,10 +1,7 @@
-
 name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
     branches: [ main, master ]
   workflow_dispatch:
 
@@ -56,9 +53,7 @@ jobs:
           JOBS=$(nproc)
           mkdir -p "$SRC" "$OUT"
 
-          # 1. SDL3 3.4.18
           if [ ! -f "$OUT/sdl3/.built" ]; then
-            echo "== Cloning & building SDL3 3.4.18"
             git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git "$SRC/SDL3-3.4.18"
             "$CMAKE" -S "$SRC/SDL3-3.4.18" -B "$OUT/sdl3/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
               -DCMAKE_TOOLCHAIN_FILE="$TC" -DANDROID_ABI=${{ env.ABI }} -DANDROID_PLATFORM=android-29 \
@@ -71,9 +66,7 @@ jobs:
             touch "$OUT/sdl3/.built"
           fi
 
-          # 2. shaderc
           if [ ! -f "$OUT/shaderc/.built" ]; then
-            echo "== Cloning & building shaderc"
             git clone --depth 1 https://github.com/google/shaderc.git "$SRC/shaderc"
             (cd "$SRC/shaderc" && python3 utils/git-sync-deps)
             "$CMAKE" -S "$SRC/shaderc" -B "$OUT/shaderc/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
@@ -90,9 +83,7 @@ jobs:
             touch "$OUT/shaderc/.built"
           fi
 
-          # 3. FFmpeg (minimal static: MP4 + H.264 + AAC)
           if [ ! -f "$OUT/ffmpeg/.built" ]; then
-            echo "== Cloning & building FFmpeg"
             git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git "$SRC/ffmpeg"
             mkdir -p "$OUT/ffmpeg-build" "$OUT/ffmpeg"
             export PATH="$TCB/bin:$PATH"
